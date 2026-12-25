@@ -350,6 +350,10 @@ with HTTP `404`.
 
 ## Queue
 
+Spotifm uses one queue across all playlists. Forward playback takes queued tracks
+in the order they were added. The active playlist resumes at its next track after
+the queue drains. Pending tracks survive playlist switches and server restarts.
+
 ### `GET /queue`
 
 Returns the transient queue only, sorted by `queue_idx`.

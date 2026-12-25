@@ -3,7 +3,7 @@ use super::helpers::{
     resolve_spotify_track_target, spotify_track_resolve_error_response,
     status_code_for_resolve_error, SpotifyTrackTarget,
 };
-use crate::audio::playback::{get_playlist_path, list_playlist_names};
+use crate::audio::playback::{get_playlist_path, list_playlist_names, parse_playlist};
 use crate::models::{
     Command, PlaylistAddResult, PlaylistInfo, PlaylistSortQuery, PlaylistTracksBody, TrackItem,
 };
@@ -50,7 +50,7 @@ pub async fn handle_playlists(state: Arc<AppState>) -> Result<impl Reply, Infall
                     }
 
                     if let Ok(content) = std::fs::read_to_string(&path) {
-                        if let Ok(tracks) = serde_json::from_str::<Vec<TrackItem>>(&content) {
+                        if let Ok(tracks) = parse_playlist(content.as_bytes()) {
                             num_tracks = tracks.len();
 
                             let mut unique_covers = HashSet::new();
@@ -408,7 +408,7 @@ pub async fn handle_playlist_get(
     }
 
     match std::fs::read_to_string(&path) {
-        Ok(content) => match serde_json::from_str::<Vec<TrackItem>>(&content) {
+        Ok(content) => match parse_playlist(content.as_bytes()) {
             Ok(tracks) => Ok(warp::reply::with_status(
                 warp::reply::json(&tracks),
                 StatusCode::OK,
