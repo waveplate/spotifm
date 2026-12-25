@@ -3,7 +3,7 @@
   "info": {
     "title": "Spotifm API",
     "description": "personal web radio server powered by Spotify.",
-    "version": "3.4.0"
+    "version": "3.4.1"
   },
   "servers": [
     {
@@ -372,7 +372,7 @@
             "required": false,
             "schema": {
               "type": "string",
-              "description": "Optional playlist to switch to or append to."
+              "description": "Playlist to switch to and append to. Omit to use the active playlist."
             }
           }
         ],
@@ -443,7 +443,7 @@
             "required": false,
             "schema": {
               "type": "string",
-              "description": "Optional playlist to switch to or append to."
+              "description": "Playlist to switch to and append to. Omit to use the active playlist."
             }
           }
         ],

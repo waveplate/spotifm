@@ -2,7 +2,7 @@ openapi: 3.0.3
 info:
   title: Spotifm API
   description: personal web radio server powered by Spotify.
-  version: 3.4.0
+  version: 3.4.1
 servers:
   - url: https://localhost:3443
     description: Local Spotifm HTTPS server
@@ -223,7 +223,7 @@ paths:
           required: false
           schema:
             type: string
-            description: Optional playlist to switch to or append to.
+            description: Playlist to switch to and append to. Omit to use the active playlist.
       responses:
         '200':
           description: The playing track status
@@ -265,7 +265,7 @@ paths:
           required: false
           schema:
             type: string
-            description: Optional playlist to switch to or append to.
+            description: Playlist to switch to and append to. Omit to use the active playlist.
       responses:
         '200':
           description: The playing track status
