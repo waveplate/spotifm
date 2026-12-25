@@ -1,3 +1,4 @@
+use crate::handlers::helpers::is_valid_playlist_name;
 use crate::models::{ActivePlaylistResponse, Command, NowPlaying, PlaylistAddResult, TrackItem};
 use crate::state::AppState;
 use crate::Cli;
@@ -6,6 +7,7 @@ use librespot::core::SpotifyUri;
 use librespot::playback::audio_backend::Sink;
 use librespot::playback::mixer::NoOpVolume;
 use librespot::playback::player::{Player, PlayerEvent};
+use serde::{Deserialize, Serialize};
 
 use std::{
     collections::{HashSet, VecDeque},
@@ -67,7 +69,7 @@ fn take_next(
     }
     let index = *playlist_idx % playlist.len().max(1);
     let track = playlist.get(index)?;
-    *playlist_idx = (index + 1) % playlist.len();
+    *playlist_idx = index + 1;
     Some(track.clone())
 }
 
@@ -212,19 +214,128 @@ fn build_now_playing(
     }
 }
 
-fn save_queue(queue: &VecDeque<TrackItem>, path: &Path) {
+fn save_playback_json(path: &Path, value: &(impl Serialize + ?Sized), description: &str) {
     let temporary = path.with_extension("tmp");
     let result = (|| -> std::io::Result<()> {
-        let data = serde_json::to_vec_pretty(queue)?;
+        let data = serde_json::to_vec_pretty(value)?;
         std::fs::write(&temporary, data)?;
         std::fs::rename(&temporary, path)
     })();
     if let Err(error) = result {
         eprintln!(
-            "[Playback] Could not save queue to {}: {error}",
+            "[Playback] Could not save {description} to {}: {error}",
             path.display()
         );
     }
+}
+
+fn save_queue(queue: &VecDeque<TrackItem>, path: &Path) {
+    save_playback_json(path, queue, "queue");
+}
+
+#[derive(Deserialize, Serialize)]
+struct PlaylistResume {
+    name: String,
+    next_track_id: Option<String>,
+}
+
+fn load_playlist_file(path: &Path) -> std::io::Result<Vec<TrackItem>> {
+    Ok(parse_playlist(BufReader::new(File::open(path)?))?)
+}
+
+fn restore_playlist(
+    resume_path: &Path,
+    default_path: &Option<PathBuf>,
+) -> (Option<PathBuf>, Vec<TrackItem>, usize) {
+    if let Ok(data) = std::fs::read(resume_path) {
+        if let Ok(resume) = serde_json::from_slice::<PlaylistResume>(&data) {
+            if is_valid_playlist_name(&resume.name) {
+                let path = get_playlist_path(&resume.name, default_path);
+                if let Ok(tracks) = load_playlist_file(&path) {
+                    let idx = resume
+                        .next_track_id
+                        .and_then(|id| tracks.iter().position(|track| track.track_id == id))
+                        .unwrap_or(0);
+                    return (Some(path), tracks, idx);
+                }
+                eprintln!("[Playback] Could not restore playlist '{}'", resume.name);
+            }
+        }
+    }
+    let tracks = default_path
+        .as_deref()
+        .and_then(|path| load_playlist_file(path).ok())
+        .unwrap_or_default();
+    (default_path.clone(), tracks, 0)
+}
+
+fn save_playlist_resume(
+    resume_path: &Path,
+    current_path: &Option<PathBuf>,
+    default_path: &Option<PathBuf>,
+    playlist: &[TrackItem],
+    playlist_idx: usize,
+) {
+    let next_track_id = playlist
+        .get(playlist_idx % playlist.len().max(1))
+        .map(|track| track.track_id.clone());
+    let resume = PlaylistResume {
+        name: get_active_playlist_name(current_path, default_path),
+        next_track_id,
+    };
+    save_playback_json(resume_path, &resume, "active playlist position");
+}
+
+fn playlist_index_after_edit(old: &[TrackItem], new: &[TrackItem], idx: usize) -> usize {
+    let start = idx % old.len().max(1);
+    let positions: std::collections::HashMap<_, _> = new
+        .iter()
+        .enumerate()
+        .rev()
+        .map(|(index, track)| (track.track_id.as_str(), index))
+        .collect();
+    old[start..]
+        .iter()
+        .chain(&old[..start])
+        .find_map(|track| positions.get(track.track_id.as_str()).copied())
+        .unwrap_or(0)
+}
+
+fn reorder_active_playlist<T>(
+    playlist: &mut [TrackItem],
+    playlist_idx: &mut usize,
+    reorder: impl FnOnce(&mut [TrackItem]) -> T,
+) -> T {
+    let next_id = playlist
+        .get(*playlist_idx % playlist.len().max(1))
+        .map(|track| track.track_id.clone());
+    let result = reorder(playlist);
+    if let Some(next_id) = next_id {
+        *playlist_idx = playlist
+            .iter()
+            .position(|track| track.track_id == next_id)
+            .unwrap_or(0);
+    }
+    result
+}
+
+fn insert_requested_tracks(
+    playlist: &mut Vec<TrackItem>,
+    playlist_idx: usize,
+    mut tracks: Vec<TrackItem>,
+) -> usize {
+    let ids: HashSet<_> = tracks.iter().map(|track| track.track_id.as_str()).collect();
+    let insert_at = playlist
+        .iter()
+        .take(playlist_idx)
+        .filter(|track| !ids.contains(track.track_id.as_str()))
+        .count();
+    playlist.retain(|track| !ids.contains(track.track_id.as_str()));
+    for track in &mut tracks {
+        track.queue_idx = None;
+    }
+    playlist.splice(insert_at..insert_at, tracks);
+    insert_at
 }
 
 fn load_queue(path: &Path, default_playlist_path: &Option<PathBuf>) -> VecDeque<TrackItem> {
@@ -374,7 +485,7 @@ fn select_previous_library(
         target_idx, item.track_name
     );
 
-    Some(((target_idx + 1) % len, item.clone()))
+    Some((target_idx + 1, item.clone()))
 }
 
 #[derive(Default)]
@@ -446,28 +557,16 @@ pub async fn playback_manager(
 
     println!("[Playback] Player ready.");
 
-    let mut current_playlist_path = state.playlist_file.clone();
     let default_playlist_path = state.playlist_file.clone();
-    let queue_path = get_playlist_dir(&default_playlist_path).join(".queue");
+    let playlist_dir = get_playlist_dir(&default_playlist_path);
+    let queue_path = playlist_dir.join(".queue");
+    let resume_path = playlist_dir.join(".active-playlist");
     let mut queue = load_queue(&queue_path, &default_playlist_path);
-
-    // load from disk
-    let mut playlist: Vec<TrackItem> = Vec::new();
-    if let Some(path) = &current_playlist_path {
-        if let Ok(f) = File::open(path) {
-            if let Ok(meta) = f.metadata() {
-                if meta.len() > 0 {
-                    let reader = BufReader::new(f);
-                    if let Ok(pl) = parse_playlist(reader) {
-                        playlist = pl;
-                        println!("[Playback] Loaded {} tracks.", playlist.len());
-                    }
-                }
-            }
-        }
-    }
-
-    let mut playlist_idx = 0;
+    let (mut current_playlist_path, mut playlist, mut playlist_idx) =
+        restore_playlist(&resume_path, &default_playlist_path);
+    let persist_resume = |path: &Option<PathBuf>, tracks: &[TrackItem], idx| {
+        save_playlist_resume(&resume_path, path, &default_playlist_path, tracks, idx);
+    };
     let mut current: Option<TrackItem> = None;
     let mut next_preload: Option<SpotifyUri> = None;
     let mut playback_request = PlaybackRequest::default();
@@ -501,6 +600,9 @@ pub async fn playback_manager(
         }
         if let Ok(sid) = SpotifyId::from_base62(&item.track_id) {
             println!("[Playback] Starting '{}'", item.track_name);
+            if item.queue_idx.is_none() {
+                persist_resume(&current_playlist_path, &playlist, playlist_idx);
+            }
             state
                 .playback_timeline
                 .mark_next_buffer_as_track_start(item.track_id.clone());
@@ -617,6 +719,7 @@ pub async fn playback_manager(
 
                         let mut final_item = None;
                         let old_queue_len = queue.len();
+                        let old_playlist_idx = playlist_idx;
 
                         if count > 0 {
                             for _ in 0..count {
@@ -637,6 +740,9 @@ pub async fn playback_manager(
 
                         if queue.len() != old_queue_len {
                             save_queue(&queue, &queue_path);
+                        }
+                        if playlist_idx != old_playlist_idx {
+                            persist_resume(&current_playlist_path, &playlist, playlist_idx);
                         }
 
                         if let Some(item) = final_item {
@@ -774,7 +880,8 @@ pub async fn playback_manager(
                         };
 
                         player.stop();
-                        playlist_idx = (pos + 1) % playlist.len();
+                        playlist_idx = pos + 1;
+                        persist_resume(&current_playlist_path, &playlist, playlist_idx);
 
                         current = Some(item.clone());
                         current_track_duration_ms = None;
@@ -804,11 +911,15 @@ pub async fn playback_manager(
                         )));
                     }
                     Some(Command::SwitchPlaylist { name, resp }) => {
+                        let path = get_playlist_path(&name, &default_playlist_path);
+                        if current_playlist_path.as_ref() == Some(&path) {
+                            let _ = resp.send(Ok(playlist.clone()));
+                            continue;
+                        }
                         // 1) Save current playlist first
                         save_playlist(&playlist, &current_playlist_path);
 
                         // 2) Load new playlist
-                        let path = get_playlist_path(&name, &default_playlist_path);
                         if !path.exists() {
                             let empty_playlist: Vec<TrackItem> = Vec::new();
                             save_playlist(&empty_playlist, &Some(path.clone()));
@@ -816,6 +927,7 @@ pub async fn playback_manager(
                             current_playlist_path = Some(path.clone());
                             playlist_idx = 0;
                             next_preload = None;
+                            persist_resume(&current_playlist_path, &playlist, playlist_idx);
                             println!(
                                 "[Playback] Created and switched to playlist '{}' at {}",
                                 name,
@@ -831,6 +943,7 @@ pub async fn playback_manager(
                                             current_playlist_path = Some(path.clone());
                                             playlist_idx = 0;
                                             next_preload = None; // Reset preload since playlist changed
+                                            persist_resume(&current_playlist_path, &playlist, playlist_idx);
                                             println!("[Playback] Switched to playlist '{}' at {} with {} tracks", name, path.display(), playlist.len());
                                             let _ = resp.send(Ok(playlist.clone()));
                                         }
@@ -860,8 +973,9 @@ pub async fn playback_manager(
                             };
 
                             if is_current {
-                                playlist.shuffle(&mut rng);
+                                reorder_active_playlist(&mut playlist, &mut playlist_idx, |tracks| tracks.shuffle(&mut rng));
                                 save_playlist(&playlist, &current_playlist_path);
+                                persist_resume(&current_playlist_path, &playlist, playlist_idx);
                                 let _ = resp.send(Ok(playlist.clone()));
                             } else if !path.exists() {
                                 let empty_playlist: Vec<TrackItem> = Vec::new();
@@ -896,8 +1010,9 @@ pub async fn playback_manager(
                                 }
                             }
                         } else {
-                            playlist.shuffle(&mut rng);
+                            reorder_active_playlist(&mut playlist, &mut playlist_idx, |tracks| tracks.shuffle(&mut rng));
                             save_playlist(&playlist, &current_playlist_path);
+                            persist_resume(&current_playlist_path, &playlist, playlist_idx);
                             let _ = resp.send(Ok(playlist.clone()));
                         }
                     }
@@ -911,10 +1026,11 @@ pub async fn playback_manager(
                             };
 
                             if is_current {
-                                match sort_playlist_tracks(&mut playlist, &by) {
+                                match reorder_active_playlist(&mut playlist, &mut playlist_idx, |tracks| sort_playlist_tracks(tracks, &by)) {
                                     Ok(()) => {
                                         next_preload = None;
                                         save_playlist(&playlist, &current_playlist_path);
+                                        persist_resume(&current_playlist_path, &playlist, playlist_idx);
                                         let _ = resp.send(Ok(playlist.clone()));
                                     }
                                     Err(e) => {
@@ -970,10 +1086,11 @@ pub async fn playback_manager(
                                 }
                             }
                         } else {
-                            match sort_playlist_tracks(&mut playlist, &by) {
+                            match reorder_active_playlist(&mut playlist, &mut playlist_idx, |tracks| sort_playlist_tracks(tracks, &by)) {
                                 Ok(()) => {
                                     next_preload = None;
                                     save_playlist(&playlist, &current_playlist_path);
+                                    persist_resume(&current_playlist_path, &playlist, playlist_idx);
                                     let _ = resp.send(Ok(playlist.clone()));
                                 }
                                 Err(e) => {
@@ -984,167 +1101,62 @@ pub async fn playback_manager(
                     }
                     Some(Command::RemoveTrack { track_id, resp }) => {
                         let old_len = playlist.len();
+                        let resume_index = playlist.iter().take(playlist_idx)
+                            .filter(|track| track.track_id != track_id).count();
                         playlist.retain(|t| t.track_id != track_id);
                         let new_len = playlist.len();
                         if old_len == new_len {
                             let _ = resp.send(Err(format!("Track '{}' not found in playlist", track_id)));
                         } else {
+                            playlist_idx = resume_index;
                             save_playlist(&playlist, &current_playlist_path);
+                            persist_resume(&current_playlist_path, &playlist, playlist_idx);
                             next_preload = None; // Reset preload in case the deleted track was preloaded
                             println!("[Playback] Removed track '{}' from playlist", track_id);
                             let _ = resp.send(Ok(playlist.clone()));
                         }
                     }
                     Some(Command::PlayNowCustom { tracks, playlist_name, resp }) => {
-                        if let Some(name) = playlist_name {
-                            println!("[CMD] PlayNowCustom on playlist '{}'", name);
-                            // 1) Save current playlist first
-                            save_playlist(&playlist, &current_playlist_path);
-
-                            // 2) Resolve and load target playlist
+                        let mut first = tracks[0].clone();
+                        first.queue_idx = None;
+                        let insert_pos = if let Some(name) = playlist_name {
+                            println!("[CMD] PlayNowCustom on playlist '{name}'");
                             let target_path = get_playlist_path(&name, &default_playlist_path);
-                            let mut target_playlist = Vec::new();
-                            if target_path.exists() {
-                                if let Ok(f) = File::open(&target_path) {
-                                    let reader = BufReader::new(f);
-                                    if let Ok(pl) = parse_playlist(reader) {
-                                        target_playlist = pl;
-                                    }
-                                }
-                            }
-
-                            // 3) Deduplicate incoming tracks from target playlist
-                            let incoming_ids: std::collections::HashSet<String> = tracks.iter().map(|t| t.track_id.clone()).collect();
-                            target_playlist.retain(|t| !incoming_ids.contains(&t.track_id));
-
-                            // 4) Append new tracks to the end
-                            for t in &tracks {
-                                let mut t_clone = t.clone();
-                                t_clone.queue_idx = None;
-                                target_playlist.push(t_clone);
-                            }
-
-                            // 5) Save target playlist
-                            save_playlist(&target_playlist, &Some(target_path.clone()));
-
-                            // 6) Switch active in-memory playlist
-                            playlist = target_playlist;
-                            current_playlist_path = Some(target_path);
-
-                            // 7) Stop and play first new track
-                            player.stop();
-                            let first_new_track = tracks[0].clone();
-                            current = Some(first_new_track.clone());
-
-                            playlist_idx = (playlist.len() - tracks.len() + 1) % playlist.len();
-
-                            let sid = SpotifyId::from_base62(&first_new_track.track_id).unwrap();
-                            let uri = SpotifyUri::Track { id: sid };
-                            state
-                                .playback_timeline
-                                .mark_next_buffer_after_restart_as_track_start(
-                                    first_new_track.track_id.clone(),
-                                );
-                            playback_request.load(&player, uri);
-                            next_preload = None;
-
-                            let _ = resp.send(build_now_playing(
-                                Some(&first_new_track),
-                                "playing",
-                                Some(0),
-                                None,
-                                state.active_listener_count(),
-                                get_active_playlist_name(
-                                    &current_playlist_path,
-                                    &default_playlist_path,
-                                ),
-                            ));
-                        } else {
-                            println!("[CMD] PlayNowCustom on default playlist");
-                            // 1) Save current playlist if we are switching away from it
-                            let default_path = default_playlist_path
-                                .clone()
-                                .unwrap_or(PathBuf::from("default.json"));
-                            let is_on_default = current_playlist_path.as_ref() == Some(&default_path);
-
-                            if !is_on_default {
+                            if current_playlist_path.as_ref() != Some(&target_path) {
                                 save_playlist(&playlist, &current_playlist_path);
-                                current_playlist_path = Some(default_path.clone());
-                                playlist = Vec::new();
-                                if default_path.exists() {
-                                    if let Ok(f) = File::open(&default_path) {
-                                        let reader = BufReader::new(f);
-                                        if let Ok(pl) = parse_playlist(reader) {
-                                            playlist = pl;
-                                        }
-                                    }
-                                }
+                                playlist = load_playlist_file(&target_path).unwrap_or_default();
+                                current_playlist_path = Some(target_path);
                             }
-
-                            // 2) Deduplicate incoming tracks from default playlist
-                            let incoming_ids: std::collections::HashSet<String> = tracks.iter().map(|t| t.track_id.clone()).collect();
-                            let resume_pos = playlist
-                                .iter()
-                                .take(playlist_idx % playlist.len().max(1))
-                                .filter(|track| !incoming_ids.contains(&track.track_id))
-                                .count();
-                            playlist.retain(|t| !incoming_ids.contains(&t.track_id));
-
-                            // 3) Find position of current playing track and insert new tracks immediately after it
-                            let mut insert_pos = 0;
-                            if let Some(ref cur) = current {
-                                if cur.queue_idx.is_some() {
-                                    if is_on_default {
-                                        insert_pos = resume_pos;
-                                    }
-                                } else if let Some(pos) = playlist.iter().position(|t| t.track_id == cur.track_id) {
-                                    insert_pos = pos + 1;
-                                } else {
-                                    let mut c = cur.clone();
-                                    c.queue_idx = None;
-                                    playlist.insert(0, c);
-                                    insert_pos = 1;
-                                }
+                            let end = playlist.len();
+                            insert_requested_tracks(&mut playlist, end, tracks)
+                        } else {
+                            println!("[CMD] PlayNowCustom on active playlist");
+                            if current_playlist_path.is_none() {
+                                current_playlist_path = Some(get_playlist_path("default", &default_playlist_path));
                             }
+                            insert_requested_tracks(&mut playlist, playlist_idx, tracks)
+                        };
+                        playlist_idx = insert_pos + 1;
+                        save_playlist(&playlist, &current_playlist_path);
+                        persist_resume(&current_playlist_path, &playlist, playlist_idx);
 
-                            for (i, t) in tracks.iter().enumerate() {
-                                let mut t_clone = t.clone();
-                                t_clone.queue_idx = None;
-                                playlist.insert(insert_pos + i, t_clone);
-                            }
+                        player.stop();
+                        let sid = SpotifyId::from_base62(&first.track_id).unwrap();
+                        state
+                            .playback_timeline
+                            .mark_next_buffer_after_restart_as_track_start(first.track_id.clone());
+                        playback_request.load(&player, SpotifyUri::Track { id: sid });
+                        current = Some(first.clone());
+                        next_preload = None;
 
-                            // 4) Save updated default playlist
-                            save_playlist(&playlist, &current_playlist_path);
-
-                            // 5) Stop and play first new track
-                            player.stop();
-                            let first_new_track = tracks[0].clone();
-                            current = Some(first_new_track.clone());
-
-                            playlist_idx = (insert_pos + 1) % playlist.len();
-
-                            let sid = SpotifyId::from_base62(&first_new_track.track_id).unwrap();
-                            let uri = SpotifyUri::Track { id: sid };
-                            state
-                                .playback_timeline
-                                .mark_next_buffer_after_restart_as_track_start(
-                                    first_new_track.track_id.clone(),
-                                );
-                            playback_request.load(&player, uri);
-                            next_preload = None;
-
-                            let _ = resp.send(build_now_playing(
-                                Some(&first_new_track),
-                                "playing",
-                                Some(0),
-                                None,
-                                state.active_listener_count(),
-                                get_active_playlist_name(
-                                    &current_playlist_path,
-                                    &default_playlist_path,
-                                ),
-                            ));
-                        }
+                        let _ = resp.send(build_now_playing(
+                            Some(&first),
+                            "playing",
+                            Some(0),
+                            None,
+                            state.active_listener_count(),
+                            get_active_playlist_name(&current_playlist_path, &default_playlist_path),
+                        ));
                     }
                     Some(Command::AddTracks { playlist_name, tracks, resp }) => {
                         println!("[CMD] AddTracks to playlist '{}'", playlist_name);
@@ -1178,7 +1190,9 @@ pub async fn playback_manager(
                             false
                         };
                         if is_active {
+                            playlist_idx = playlist_index_after_edit(&playlist, &target_playlist, playlist_idx);
                             playlist = target_playlist;
+                            persist_resume(&current_playlist_path, &playlist, playlist_idx);
                         }
 
                         let added_tracks = total_tracks.saturating_sub(original_len);
@@ -1229,7 +1243,9 @@ pub async fn playback_manager(
                             false
                         };
                         if is_active {
+                            playlist_idx = playlist_index_after_edit(&playlist, &target_playlist, playlist_idx);
                             playlist = target_playlist;
+                            persist_resume(&current_playlist_path, &playlist, playlist_idx);
                             next_preload = None;
                         }
 
@@ -1241,7 +1257,7 @@ pub async fn playback_manager(
                         if target_path.exists() {
                             if let Err(e) = std::fs::remove_file(&target_path) {
                                 let _ = resp.send(Err(format!("Failed to delete playlist file: {}", e)));
-                                return;
+                                continue;
                             }
                         }
 
@@ -1262,6 +1278,7 @@ pub async fn playback_manager(
                                 }
                             }
                             playlist_idx = 0;
+                            persist_resume(&current_playlist_path, &playlist, playlist_idx);
                             next_preload = None;
                         }
 
@@ -1273,6 +1290,7 @@ pub async fn playback_manager(
 
                         let mut final_item = None;
                         let old_queue_len = queue.len();
+                        let old_playlist_idx = playlist_idx;
                         for _ in 0..old_queue_len + playlist.len() {
                             let Some(item) = take_next(&mut queue, &playlist, &mut playlist_idx) else {
                                 break;
@@ -1290,6 +1308,9 @@ pub async fn playback_manager(
 
                         if queue.len() != old_queue_len {
                             save_queue(&queue, &queue_path);
+                        }
+                        if playlist_idx != old_playlist_idx {
+                            persist_resume(&current_playlist_path, &playlist, playlist_idx);
                         }
 
                         if let Some(item) = final_item {
@@ -1456,6 +1477,8 @@ pub async fn playback_manager(
                                 let uri = SpotifyUri::Track { id: sid };
                                 if item.queue_idx.is_some() {
                                     save_queue(&queue, &queue_path);
+                                } else {
+                                    persist_resume(&current_playlist_path, &playlist, playlist_idx);
                                 }
                                 state
                                     .playback_timeline
@@ -1656,6 +1679,89 @@ mod tests {
         save_queue(&queue, &queue_path);
         assert!(load_queue(&queue_path, &default_path).is_empty());
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn queued_tracks_resume_the_selected_playlist_after_restart() {
+        let directory =
+            std::env::temp_dir().join(format!("spotifm-resume-{}", rand::random::<u64>()));
+        let default_path = Some(directory.join("default.json"));
+        let afx_path = Some(directory.join("afx.json"));
+        let resume_path = directory.join(".active-playlist");
+        let queue_path = directory.join(".queue");
+        save_playlist(&[track("default track")], &default_path);
+        let afx_tracks = [track("afx first"), track("afx next")];
+        save_playlist(&afx_tracks, &afx_path);
+
+        let mut cursor = 1;
+        save_playlist_resume(&resume_path, &afx_path, &default_path, &afx_tracks, cursor);
+        let mut queue = VecDeque::new();
+        queue_tracks(
+            &mut queue,
+            vec![track("first request"), track("second request")],
+        );
+        assert_eq!(
+            take_next(&mut queue, &afx_tracks, &mut cursor)
+                .unwrap()
+                .track_id,
+            "first request"
+        );
+        assert_eq!(cursor, 1);
+        save_queue(&queue, &queue_path);
+
+        let (path, playlist, mut cursor) = restore_playlist(&resume_path, &default_path);
+        assert_eq!(path, afx_path);
+        let mut queue = load_queue(&queue_path, &default_path);
+        assert_eq!(
+            take_next(&mut queue, &playlist, &mut cursor)
+                .unwrap()
+                .track_id,
+            "second request"
+        );
+        assert_eq!(
+            take_next(&mut queue, &playlist, &mut cursor)
+                .unwrap()
+                .track_id,
+            "afx next"
+        );
+        assert!(load_playlist_file(default_path.as_deref().unwrap())
+            .unwrap()
+            .iter()
+            .all(|track| track.track_id == "default track"));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn explicit_play_keeps_the_queue_and_the_next_playlist_track() {
+        let mut playlist = vec![track("afx first"), track("afx next")];
+        let mut queue = VecDeque::new();
+        queue_tracks(&mut queue, vec![track("queued request")]);
+
+        let insert_at = insert_requested_tracks(&mut playlist, 1, vec![track("play now")]);
+        assert_eq!(playlist[insert_at].track_id, "play now");
+        let mut cursor = insert_at + 1;
+        assert_eq!(
+            take_next(&mut queue, &playlist, &mut cursor)
+                .unwrap()
+                .track_id,
+            "queued request"
+        );
+        assert_eq!(
+            take_next(&mut queue, &playlist, &mut cursor)
+                .unwrap()
+                .track_id,
+            "afx next"
+        );
+    }
+
+    #[test]
+    fn playlist_edits_preserve_the_next_surviving_track() {
+        let old = [track("first"), track("deleted"), track("next")];
+        let mut new = [track("first"), track("next")];
+        let mut cursor = playlist_index_after_edit(&old, &new, 1);
+        assert_eq!(new[cursor].track_id, "next");
+        reorder_active_playlist(&mut new, &mut cursor, |tracks| tracks.reverse());
+        assert_eq!(new[cursor].track_id, "next");
     }
 
     #[test]

@@ -274,7 +274,7 @@ Returns the current `NowPlaying` snapshot.
 
 Behavior:
 
-- If `playlist` is omitted, the resolved tracks are inserted into the default playlist immediately after the current track and playback jumps to the first resolved track.
+- If `playlist` is omitted, the resolved tracks are inserted at the active playlist's next playback position and playback jumps to the first resolved track.
 - If `playlist` is provided, the named playlist is loaded or created on disk, the resolved tracks are appended, the active playlist switches to it, and playback starts there.
 
 Response: `NowPlaying`
@@ -353,6 +353,7 @@ with HTTP `404`.
 Spotifm uses one queue across all playlists. Forward playback takes queued tracks
 in the order they were added. The active playlist resumes at its next track after
 the queue drains. Pending tracks survive playlist switches and server restarts.
+Spotifm restores the selected playlist and its next track after a restart.
 
 ### `GET /queue`
 
@@ -430,6 +431,7 @@ Returns the named playlist's tracks as `TrackItem[]`.
 ### `GET /playlist/switch/<name>`
 
 Switches the active playlist and returns its full track list as `TrackItem[]`.
+The selected playlist supplies the next track once the queue is empty.
 
 If the named playlist does not exist yet, it is created implicitly as an empty playlist and then activated.
 
