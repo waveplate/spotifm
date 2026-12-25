@@ -38,7 +38,7 @@
         const AUDIO_STALL_TIMEOUT_MS = 10000;
         const AUDIO_RECONNECT_BASE_DELAY_MS = 1000;
         const AUDIO_RECONNECT_MAX_DELAY_MS = 10000;
-        const SPOTIFM_PLAYER_VERSION = 73;
+        const SPOTIFM_PLAYER_VERSION = 74;
 
         // Check if saved localStorage version matches/exceeds current version, otherwise clear it.
         (function checkLocalStorageVersion() {
@@ -4505,6 +4505,12 @@
         }
         const MILKDROP_DEFAULT_BLEND_SECONDS = 2.7;
         const MILKDROP_USER_BLEND_SECONDS = 5.7;
+        // These presets render the same frames with or without audio input.
+        const NON_AUDIO_REACTIVE_MILKDROP_PRESETS = new Set([
+            'flexi + amandio c - organic12-3d-2.milk',
+            'martin - mandelbox explorer - high speed demo version',
+            'shifter - dark tides bdrv mix 2',
+        ]);
 
         let audioCtx = null;
         let analyser = null;
@@ -4956,6 +4962,7 @@
                             throw new Error('butterchurn-presets did not expose window.base');
                         }
                         milkdropPresets = Object.entries(presetExports)
+                            .filter(([name]) => !NON_AUDIO_REACTIVE_MILKDROP_PRESETS.has(name))
                             .map(([name, preset]) => ({ name, preset }))
                             .sort((a, b) => a.name.localeCompare(b.name));
                         milkdropPresetMap = new Map(milkdropPresets.map((entry) => [entry.name, entry]));
